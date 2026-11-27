@@ -44,7 +44,12 @@ query IssueContext($id: String!) {
 }
 `
 
+// Returns the GraphQL `data` object, or undefined when the body is not JSON
+// or carries no data (Linear answers errors as `{ errors }` alone).
 export function parseLinearGqlResponse(rawGqlResponse) {
-    const parsed = JSON.parse(rawGqlResponse.text)
-    return parsed.data
+    try {
+        return JSON.parse(rawGqlResponse.text)?.data ?? undefined
+    } catch {
+        return undefined
+    }
 }

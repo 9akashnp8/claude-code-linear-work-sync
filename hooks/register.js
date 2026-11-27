@@ -3,12 +3,14 @@ import { WORK_SUMMARIZER_SYSTEM_PROMPT } from "./prompt";
 import { ISSUE_DETAIL_QUERY, parseLinearGqlResponse } from "./linear"
 const LINEAR_API_BASE_URL = "https://api.linear.app/graphql";
 
-const PLUGIN_NAME = "linear-work-sync";
-
 // The engine reads atom refs statically, so plugin and key must be literals.
+// The update the model wrote for this session. The shape tag makes the atom
+// read a value stored by an earlier version (which stored the raw HTTP
+// response here) as the initial "", since state outlives a reload.
 const summary = atom(
   { plugin: "linear-work-sync", key: "summary" },
   "",
+  { shape: "summary-2" },
 );
 
 // Session state, not $.store: it has to last exactly as long as the key that
@@ -103,10 +105,8 @@ export function register(on) {
   //   return next(e); // pass other messages through unchanged
   // });
 
-  on("ui.render", { component: "Pane" }, async ($, e, next) => {
+  on("ui.render", { component: "Pane", requestId: "linear-issue-linking-pane" }, async ($, e) => {
     const sessionId = await $.session.id();
-    if (e.requestId !== "linear-issue-linking-pane") return next(e);
-
     const { Box, Text, Button, Input, Select } = $.ui.resolve(e);
 
     const isConnected = await read($, connected);
@@ -120,27 +120,35 @@ export function register(on) {
     }
     const showIssueForm = isConnected && !fetchError;
 
-    const issueLinkForm = Box({
-      children: [
-        Select({
-          key: "linear-issue-selection",
-          label: "Select the Linear Issue you want to link to this session",
-          options: issueNodes.map((n) => ({ value: n.id, label: n.title })),
-          value: "",
-          onSelect: async (value) => {
-            // Merge into the existing map so other sessions keep their links.
-            const sessionIssueMap =
-              (await $.store.get("sessionIssueMap")) ?? {};
-            await $.store.set("sessionIssueMap", {
-              ...sessionIssueMap,
-              [sessionId]: value,
-            });
-            await $.ui.log(`Session ${sessionId} linked to Issue: ${value}`);
-            await $.ui.close({ id: "linear-issue-linking-pane" });
-          },
-        }),
-      ],
-    });
+    // Built only when shown: Select refuses an empty options list, and
+    // calling it builds the element right away, shown or not.
+    const issueLinkForm = () => {
+      if (issueNodes.length === 0) {
+        return Text({
+          children: ["No issues found in this Linear workspace."],
+        });
+      }
+      return Box({
+        children: [
+          Select({
+            key: "linear-issue-selection",
+            label: "Select the Linear Issue you want to link to this session",
+            options: issueNodes.map((n) => ({ value: n.id, label: n.title })),
+            onSelect: async (value) => {
+              // Merge into the existing map so other sessions keep their links.
+              const sessionIssueMap =
+                (await $.store.get("sessionIssueMap")) ?? {};
+              await $.store.set("sessionIssueMap", {
+                ...sessionIssueMap,
+                [sessionId]: value,
+              });
+              await $.ui.log(`Session ${sessionId} linked to Issue: ${value}`);
+              await $.ui.close({ id: "linear-issue-linking-pane" });
+            },
+          }),
+        ],
+      });
+    };
 
     return Box({
       children: [
@@ -151,9 +159,9 @@ export function register(on) {
               children: ["Link the Linear Issue that you want to work on"],
             }),
             Input({
-              key: "linear-base-url",
-              label: "Linear Base URL",
-              placeholder: "Enter the Liner Organization Base URL",
+              key: "linear-api-key",
+              label: "Linear API key",
+              placeholder: "Paste a Linear personal API key (lin_api_...)",
               value: "",
               submitLabel: "add",
               autoFocus: true,
@@ -192,19 +200,16 @@ export function register(on) {
               : []),
           ],
         }),
-        ...(showIssueForm ? [issueLinkForm] : []),
+        ...(showIssueForm ? [issueLinkForm()] : []),
       ],
     });
   });
 
-  on("ui.render", { component: "Pane" }, async ($, e, next) => {
-    if (e.requestId !== "linear-issue-update-pane") return next(e);
-
+  on("ui.render", { component: "Pane", requestId: "linear-issue-update-pane" }, async ($, e) => {
     const sessionId = await $.session.id();
     const sessionIssueMap = (await $.store.get("sessionIssueMap")) ?? {};
     const linkedIssue = sessionIssueMap[sessionId];
-    const redraw = () => $.ui.invalidate("ui.render");
-    const { Box, Text, Button, Input, Select } = $.ui.resolve(e);
+    const { Box, Text, Button } = $.ui.resolve(e);
 
     if (!linkedIssue) {
       return Box({
@@ -219,13 +224,7 @@ export function register(on) {
       });
     }
 
-    const text = await read($, summary)
-
-    const agents = await $.agent.list();
-    await $.ui.log(JSON.stringify(agents));
-    const workSummarizerAgent = agents.find(
-      (a) => a.type == `${PLUGIN_NAME}:work-summarizer`,
-    );
+    const text = await read($, summary);
 
     async function generateSummary() {
       await $.ui.log("Summary generation started");
@@ -246,14 +245,11 @@ export function register(on) {
       const issue = parseLinearGqlResponse(issueDetail)?.issue;
       if (!issue) {
         await $.ui.log(
-          `Could not load Linear issue ${linkedIssue}: ${issueDetail.text}`,
+          `Could not load Linear issue ${linkedIssue}: HTTP ${issueDetail.status} ${issueDetail.text}`,
         );
         return;
       }
 
-      update($, summary, () => issueDetail)
-
-      await $.ui.log(`Text: ${JSON.stringify(issue)}`)
       const sessionMessages = await $.session.messages();
 
       // The system prompt promises previous updates oldest first, and the
@@ -286,15 +282,21 @@ ${sessionTranscript}
 
 Write the update for this session.`;
 
+      // model.complete resolves { isAnswered: false, reason } for what the
+      // provider did, and rejects only when the engine refuses to send.
       try {
         const r = await $.model.complete({
           model: "sonnet",
           system: WORK_SUMMARIZER_SYSTEM_PROMPT,
           prompt,
         });
-        await $.ui.log(`Summary Response: ${JSON.stringify(r)}`);
-        const answer = r.isAnswered ? r.text.trim() : "unknown";
-        await $.ui.log(`Answer: ${answer}`);
+        if (!r.isAnswered) {
+          await $.ui.log(`Summary generation failed: ${r.reason}`);
+          return;
+        }
+        // Writing the atom redraws the pane with the new update.
+        await update($, summary, () => r.text.trim());
+        await $.ui.log("Summary generated");
       } catch (err) {
         await $.ui.log(`model.complete failed: ${err}`);
       }
@@ -319,12 +321,12 @@ Write the update for this session.`;
               key: "clear-update-from-history",
               label: "Clear Update from history",
               onPress: async () => {
-                update($, summary, () => '')
+                await update($, summary, () => "");
               },
             }),
             Text({
-              children: [`Summary: ${JSON.stringify(text)}`]
-            })
+              children: [text ? `Summary:\n${text}` : "No update generated yet."],
+            }),
           ],
         }),
       ],
