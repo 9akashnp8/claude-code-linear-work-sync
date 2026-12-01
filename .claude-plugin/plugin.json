@@ -1,7 +1,7 @@
 {
   "name": "linear-work-sync",
   "version": "0.1.0",
-  "description": "Counts Claude's tool calls, shows the count beside the spinner, and adds a /tally command",
+  "description": "Links a Claude Code session to a Linear issue and drafts a progress update for it from the session",
   "author": { "name": "Your Name" },
   "types": "./types/index.d.ts"
 }
